@@ -21,7 +21,8 @@ PLUGS = {
     "CCS Combo 2 Plug (Cable Attached)": "CCS",
     "CCS Combo 1 Plug (Cable Attached)": "CCS1",
     "CHAdeMO": "CHAdeMO",
-    "Tesla Connector": "Tesla",
+    # Swiss Superchargers carry CCS2; the BFE feed labels them "Tesla Connector".
+    "Tesla Connector": "CCS",
     "Type J Swiss Standard": "Type 13",
 }
 
@@ -54,7 +55,8 @@ def current_type(f, plug):
 def station_name(r):
     raw = r.get("ChargingStationNames") or []
     names = {n.get("lang"): n["value"] for n in (raw if isinstance(raw, list) else [raw]) if n.get("value")}
-    return names.get("de") or names.get("en") or next(iter(names.values()), "")
+    name = names.get("de") or names.get("en") or next(iter(names.values()), "")
+    return name or ("Tesla Supercharger" if r["_op"] == "Tesla" else "")
 
 
 def address(r):
