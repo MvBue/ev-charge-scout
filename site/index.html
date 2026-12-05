@@ -123,7 +123,7 @@ select{background:var(--surface);border:1px solid var(--line);border-radius:6px;
   </div>
   <div class="list" id="list"></div>
   <p class="note">Distances are straight-line. Range per 10 min assumes full station power and 18 kWh/100 km; most cars charge slower than the station maximum.
-    Data: <a href="https://ich-tanke-strom.ch" target="_blank" rel="noopener">ich-tanke-strom.ch</a> (Swiss Federal Office of Energy). Outside Switzerland: <a href="https://openchargemap.org" target="_blank" rel="noopener">Open Charge Map</a> (zoom in to load; no live availability, prices rare). Place search: <a href="https://nominatim.openstreetmap.org" target="_blank" rel="noopener">Nominatim</a> / OpenStreetMap. Prices per charge point and tariff: <a href="https://chargeprice.github.io/chargeprice-api-docs/api/v1/opendata/charging_prices_switzerland.html" target="_blank" rel="noopener">Chargeprice, Charging Prices Switzerland</a> (open data), otherwise ich-tanke-strom.ch; known for about a quarter of stations.</p>
+    Data: <a href="https://ich-tanke-strom.ch" target="_blank" rel="noopener">ich-tanke-strom.ch</a> (Swiss Federal Office of Energy). Outside Switzerland: <a href="https://openchargemap.org" target="_blank" rel="noopener">Open Charge Map</a> (zoom in to load; no live availability, prices rare). Germany: <a href="https://www.mobidata-bw.de/dataset/e-ladesaulen" target="_blank" rel="noopener">MobiData BW / NVBW, OCPDB</a> (<a href="https://www.govdata.de/dl-de/by-2-0" target="_blank" rel="noopener">dl-de/by-2-0</a>; zoom in to load; live availability, no prices yet). Place search: <a href="https://nominatim.openstreetmap.org" target="_blank" rel="noopener">Nominatim</a> / OpenStreetMap. Prices per charge point and tariff: <a href="https://chargeprice.github.io/chargeprice-api-docs/api/v1/opendata/charging_prices_switzerland.html" target="_blank" rel="noopener">Chargeprice, Charging Prices Switzerland</a> (open data), otherwise ich-tanke-strom.ch; known for about a quarter of stations.</p>
 </div>
 
 <script>
@@ -131,7 +131,13 @@ const STATUS_URL = "https://data.geo.admin.ch/ch.bfe.ladestellen-elektromobilita
 // Public by design: phones call Open Charge Map directly, so a secret could not hide it.
 const OCM_KEY = "d35b3d27-a35e-4c59-97b2-9d651f7e8704", OCM_MIN_ZOOM = 9, OCM_MAX = 1000, OCM_CH = 217;
 const OCM_PLUGS = {1:"Type 1", 2:"CHAdeMO", 25:"Type 2", 1036:"Type 2 cable", 27:"Tesla", 30:"Tesla", 32:"CCS1", 33:"CCS", 28:"Schuko", 1037:"Type 13"};
-const OCM_PRIVATE = new Set([2, 3, 6]), OCM_DEAD = new Set([100, 150, 200, 210]);
+const OCM_PRIVATE = new Set([2, 3, 6]), OCM_DEAD = new Set([100, 150, 200, 210]), OCM_DE = 87;
+// Germany: AFIR data bundled by MobiData BW (OCPDB), keyless and CORS-enabled; rate limited, so fetch each area once.
+// Its connector tariff_ids do not resolve against its tariff list, so no German prices yet.
+const OCPDB_URL = "https://api.mobidata-bw.de/ocpdb/api/public/ocpi/2.2/locations", OCPDB_MIN_ZOOM = 11, OCPDB_PAGES = 3;
+const DE_BOX = L.latLngBounds([47.2, 5.8], [55.1, 15.1]);
+const OCPDB_PLUGS = {IEC_62196_T2:"Type 2", IEC_62196_T2_COMBO:"CCS", CHADEMO:"CHAdeMO", IEC_62196_T1:"Type 1", IEC_62196_T1_COMBO:"CCS1", DOMESTIC_F:"Schuko", TESLA_S:"Tesla"};
+const OCPDB_STATUS = {AVAILABLE:"Available", CHARGING:"Occupied", BLOCKED:"Occupied", RESERVED:"Occupied", OUTOFORDER:"OutOfService", INOPERATIVE:"OutOfService"};
 const PREF_KEY = "ecs-prefs-v1", LIST_MAX = 40, KWH_PER_KM = 0.18;
 const ls = { get(k){try{return localStorage.getItem(k)}catch(e){return null}}, set(k,v){try{localStorage.setItem(k,v)}catch(e){}} };
 const $ = id => document.getElementById(id);
@@ -153,6 +159,7 @@ const prefs = Object.assign({minKw:0, type:"All", plug:"", onlyFree:false, onlyP
 const savePrefs = () => ls.set(PREF_KEY, JSON.stringify(prefs));
 
 let stations = [], ocmSeen = new Set(), ocmState = "", status = {}, statusAt = null, me = null, fetchedAt = null;
+let deSeen = new Set(), deBoxes = [], deState = "", deStatus = {};
 const map = L.map("map", {preferCanvas:true, zoomControl:true}).setView([46.8, 8.23], 8);
 L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {maxZoom:19,
   attribution:'&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'}).addTo(map);
@@ -180,8 +187,9 @@ function prep(s){
 function pointsOk(s){
   return s.points.filter(p => (p.kw || 0) >= prefs.minKw && (prefs.type === "All" || p.type === prefs.type) && (!prefs.plug || p.plug === prefs.plug));
 }
-const freeCount = ids => ids.filter(i => status[i] === "Available").length;
-const knownCount = ids => ids.filter(i => status[i] && status[i] !== "Unknown" && status[i] !== "EvseNotFound").length;
+const statusOf = i => status[i] || deStatus[i];
+const freeCount = ids => ids.filter(i => statusOf(i) === "Available").length;
+const knownCount = ids => ids.filter(i => statusOf(i) && statusOf(i) !== "Unknown" && statusOf(i) !== "EvseNotFound").length;
 
 function visible(){
   const out = [];
@@ -265,7 +273,7 @@ let current = [];
 function render(){ current = visible(); drawMap(current); drawList(current); renderMeta(); }
 function renderMeta(){
   const t = d => d ? d.toLocaleString("de-CH", {dateStyle:"short", timeStyle:"short"}) : "–";
-  $("metaLine").textContent = `CH data ${t(fetchedAt)} · live status ${statusAt ? t(statusAt) : "unavailable"}${ocmState ? " · Europe: " + ocmState : ""}`;
+  $("metaLine").textContent = `CH data ${t(fetchedAt)} · live status ${statusAt ? t(statusAt) : "unavailable"}${deState ? " · Germany: " + deState : ""}${ocmState ? " · Europe: " + ocmState : ""}`;
 }
 
 function chips(el, opts, key, fmt){
@@ -293,7 +301,7 @@ function setupControls(){
   $("legend").innerHTML = SPEEDS.map(s => `<span><i class="dot" style="background:${css(s.var)}"></i>${s.label}</span>`).join("")
     + `<span><i class="dot" style="border:2px solid ${css("--busy")}"></i>all occupied</span>`;
   let t = null;
-  map.on("moveend", () => { if (!me) drawList(current); clearTimeout(t); t = setTimeout(loadOcm, 600); });
+  map.on("moveend", () => { if (!me) drawList(current); clearTimeout(t); t = setTimeout(() => { loadOcm(); loadOcpdb(); }, 600); });
 }
 
 function showMsg(t){ $("msg").textContent = t; $("msg").hidden = !t; }
@@ -378,13 +386,63 @@ async function loadOcm(){
     const r = await fetch(url);
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const added = (await r.json())
-      .filter(x => x.AddressInfo?.CountryID !== OCM_CH && !OCM_DEAD.has(x.StatusTypeID) && !ocmSeen.has(x.ID))
+      .filter(x => ![OCM_CH, OCM_DE].includes(x.AddressInfo?.CountryID) && !OCM_DEAD.has(x.StatusTypeID) && !ocmSeen.has(x.ID))
       .map(x => { ocmSeen.add(x.ID); return prep(fromOcm(x)); })
       .filter(s => s.points.length);
     ocmState = "Open Charge Map";
     if (added.length){ stations.push(...added); fillPlugs(); render(); } else renderMeta();
   } catch (e) { ocmState = `failed (${e.message})`; renderMeta(); }
   ocmBusy = false;
+}
+
+function fromOcpdb(l){
+  const points = new Map();
+  for (const e of l.evses || []){
+    if (e.presence === "ABSENT" || e.status === "REMOVED") continue;
+    const c = e.connectors?.reduce((a, b) => (b.max_electric_power || 0) > (a.max_electric_power || 0) ? b : a);
+    if (!c) continue;
+    const kw = c.max_electric_power ? Math.round(c.max_electric_power / 100) / 10 : null;
+    const type = c.power_type === "DC" ? "DC" : "AC";
+    const plug = c.standard === "IEC_62196_T2" && c.format === "CABLE" ? "Type 2 cable" : OCPDB_PLUGS[c.standard] || c.standard;
+    const key = `${kw}|${type}|${plug}`;
+    if (!points.has(key)) points.set(key, {kw, type, plug, ids: []});
+    const id = `de:${e.uid}`;
+    points.get(key).ids.push(id);
+    if (OCPDB_STATUS[e.status]) deStatus[id] = OCPDB_STATUS[e.status];
+  }
+  return {
+    lat: l.coordinates.latitude, lon: l.coordinates.longitude, name: l.name || "", op: l.operator?.name || "",
+    addr: [l.address, [l.postal_code, l.city].filter(Boolean).join(" ")].filter(Boolean).join(", "),
+    access: "", open24: null, price: null, points: [...points.values()],
+  };
+}
+
+async function loadOcpdb(){
+  const b = map.getBounds();
+  if (map.getZoom() < OCPDB_MIN_ZOOM || !DE_BOX.intersects(b) || deBoxes.some(x => x.contains(b))) return;
+  deState = "loading…"; renderMeta();
+  try {
+    const q = `country=DEU&lat_min=${b.getSouth()}&lat_max=${b.getNorth()}&lon_min=${b.getWest()}&lon_max=${b.getEast()}&limit=1000`;
+    let items = [], offset = 0;
+    for (let page = 0; page < OCPDB_PAGES; page++){
+      const r = await fetch(`${OCPDB_URL}?${q}&offset=${offset}`);
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const d = await r.json();
+      items.push(...d.items);
+      if (!d.next_offset || !d.items.length) break;
+      offset = d.next_offset;
+    }
+    // The BNetzA register duplicates many live-fed sites; keep the live copy.
+    const live = items.filter(l => l.source !== "bnetza_api").map(l => l.coordinates);
+    const near = (a, c) => Math.abs(a.latitude - c.latitude) < 0.0005 && Math.abs(a.longitude - c.longitude) < 0.0007;
+    const added = items
+      .filter(l => !deSeen.has(l.id) && (l.source !== "bnetza_api" || !live.some(c => near(l.coordinates, c))))
+      .map(l => { deSeen.add(l.id); return prep(fromOcpdb(l)); })
+      .filter(s => s.points.length);
+    deBoxes.push(b);
+    deState = "MobiData BW";
+    if (added.length){ stations.push(...added); fillPlugs(); render(); } else renderMeta();
+  } catch (e) { deState = `failed (${e.message})`; renderMeta(); }
 }
 
 async function loadStatus(){
