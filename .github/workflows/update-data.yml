@@ -26,12 +26,14 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      - id: pages
+        uses: actions/configure-pages@v5
+
       - name: Fetch charger data from BFE
         run: python3 fetch_chargers.py --out site/chargers.json
         env:
           CHARGEPRICE_API_KEY: ${{ secrets.CHARGEPRICE_API_KEY }}
-
-      - uses: actions/configure-pages@v5
+          PREVIOUS_DATA_URL: ${{ steps.pages.outputs.base_url }}/chargers.json
 
       - uses: actions/upload-pages-artifact@v4
         with:

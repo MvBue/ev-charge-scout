@@ -104,7 +104,17 @@ def tariff(elements):
             parts.append(f"{pc['price']:g} {UNITS[pc['type']]}{restriction_text(el.get('restrictions'))}")
             if pc["type"] == "ENERGY":
                 kwh = pc["price"] if kwh is None else min(kwh, pc["price"])
-    return " + ".join(parts) or "free", kwh
+    return " + ".join(parts), kwh
+
+
+def previous_tariffs(url):
+    out = defaultdict(set)
+    for s in get_json(url)["stations"]:
+        for p in s["points"]:
+            for t in p.get("tariffs", []):
+                for i in p["ids"]:
+                    out[evse_key(i)] |= {(label, t["price"], t["kwh"]) for label in t["by"]}
+    return out
 
 
 def get_tariffs():
@@ -114,21 +124,29 @@ def get_tariffs():
     try:
         d = get_json(CHARGEPRICE_URL, {"API-Key": key, "Content-Type": "application/json"})
     except Exception as e:  # an outage or the rate limit must not block the BFE update
-        print(f"Chargeprice skipped: {e}")
-        return {}
+        prev = os.environ.get("PREVIOUS_DATA_URL")
+        print(f"Chargeprice failed ({e}), {'reusing ' + prev if prev else 'no tariffs'}")
+        try:
+            return previous_tariffs(prev) if prev else {}
+        except Exception as e2:
+            print(f"Previous data unavailable: {e2}")
+            return {}
     inc = {(x["type"], x["id"]): x["attributes"] for x in d.get("included", [])}
-    out = defaultdict(dict)
+    out = defaultdict(set)
     for r in d["data"]:
+        text, kwh = tariff(r["attributes"]["elements"])
+        if not text:  # all-zero tariffs are placeholders, not free charging
+            continue
         rel = r["relationships"]
         label = f"{inc[('company', rel['emp']['data']['id'])]['name']} {inc[('tariff', rel['tariff']['data']['id'])]['name']}"
-        out[evse_key(r["attributes"]["evse_id"])][label] = tariff(r["attributes"]["elements"])
+        out[evse_key(r["attributes"]["evse_id"])].add((label, text, kwh))
     return out
 
 
 def point_tariffs(ids, tariffs):
     by_price = {}
     for i in ids:
-        for label, (text, kwh) in tariffs.get(evse_key(i), {}).items():
+        for label, text, kwh in tariffs.get(evse_key(i), ()):
             by_price.setdefault((text, kwh), set()).add(label)
     return sorted(({"price": t, "kwh": k, "by": sorted(b)} for (t, k), b in by_price.items()),
                   key=lambda x: (x["kwh"] is None, x["kwh"] or 0))
