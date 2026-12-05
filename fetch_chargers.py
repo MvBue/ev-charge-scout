@@ -13,6 +13,7 @@ OICP_URL = f"{BASE}/data/oicp/ch.bfe.ladestellen-elektromobilitaet.json"
 # Prices and the station grouping only exist in the HTML popups of the GeoJSON layer.
 GEOJSON_URL = f"{BASE}/data/ch.bfe.ladestellen-elektromobilitaet_en.json"
 NO_PRICE = "Please consult your provider"
+MIN_PRICED_SHARE = 0.1
 
 PLUGS = {
     "Type 2 Outlet": "Type 2",
@@ -118,13 +119,16 @@ def main():
     ap.add_argument("--out", default="site/chargers.json")
     args = ap.parse_args()
     stations = build(get_json(OICP_URL), get_json(GEOJSON_URL))
+    n_price = sum(1 for s in stations if s["price"])
+    # Failing keeps the previous deploy live instead of shipping a copy without prices.
+    if n_price < MIN_PRICED_SHARE * len(stations):
+        raise SystemExit(f"Only {n_price} of {len(stations)} stations have a price, refusing to write {args.out}")
     out = {"meta": {"fetchedAt": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     "source": "BFE / ich-tanke-strom.ch (data.geo.admin.ch)"},
            "stations": stations}
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(out, f, ensure_ascii=False, separators=(",", ":"))
     n_evse = sum(len(p["ids"]) for s in stations for p in s["points"])
-    n_price = sum(1 for s in stations if s["price"])
     print(f"{len(stations)} stations, {n_evse} charge points, {n_price} with price -> {args.out}")
 
 
