@@ -28,6 +28,8 @@ jobs:
 
       - name: Fetch charger data from BFE
         run: python3 fetch_chargers.py --out site/chargers.json
+        env:
+          CHARGEPRICE_API_KEY: ${{ secrets.CHARGEPRICE_API_KEY }}
 
       - uses: actions/configure-pages@v5
 

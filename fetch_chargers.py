@@ -3,6 +3,7 @@ import argparse
 import gzip
 import html
 import json
+import os
 import re
 import urllib.request
 from collections import defaultdict
@@ -14,6 +15,8 @@ OICP_URL = f"{BASE}/data/oicp/ch.bfe.ladestellen-elektromobilitaet.json"
 GEOJSON_URL = f"{BASE}/data/ch.bfe.ladestellen-elektromobilitaet_en.json"
 NO_PRICE = "Please consult your provider"
 MIN_PRICED_SHARE = 0.1
+# Rate limited to 2 requests per day per IP.
+CHARGEPRICE_URL = "https://api.chargeprice.app/v1/opendata/charging_prices_ch"
 
 PLUGS = {
     "Type 2 Outlet": "Type 2",
@@ -28,8 +31,8 @@ PLUGS = {
 }
 
 
-def get_json(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "ev-charge-scout", "Accept-Encoding": "gzip"})
+def get_json(url, headers=None):
+    req = urllib.request.Request(url, headers={"User-Agent": "ev-charge-scout", "Accept-Encoding": "gzip", **(headers or {})})
     with urllib.request.urlopen(req, timeout=120) as r:
         raw = r.read()
     return json.loads(gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw)
@@ -71,7 +74,68 @@ def popup_text(desc):
     return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", desc))).strip()
 
 
-def build(oicp, geo):
+def evse_key(evse_id):
+    return evse_id.replace("*", "").upper()
+
+
+def restriction_text(r):
+    if not r:
+        return ""
+    parts = []
+    if r.get("min_duration"):
+        parts.append(f"> {r['min_duration'] / 3600:g}h")
+    if r.get("max_duration"):
+        parts.append(f"< {r['max_duration'] / 3600:g}h")
+    if r.get("start_time") or r.get("end_time"):
+        parts.append(f"{r.get('start_time') or '00:00'}–{r.get('end_time') or '24:00'}")
+    return f" ({', '.join(parts)})" if parts else ""
+
+
+# TIME is per minute in this feed (despite the OCPI docs saying per hour): it matches the BFE price texts.
+UNITS = {"ENERGY": "CHF/kWh", "TIME": "CHF/min", "PARKING_TIME": "CHF/min parking", "FLAT": "CHF/session"}
+
+
+def tariff(elements):
+    parts, kwh = [], None
+    for el in elements:
+        for pc in el["price_components"]:
+            if not pc["price"] or pc["type"] not in UNITS:
+                continue
+            parts.append(f"{pc['price']:g} {UNITS[pc['type']]}{restriction_text(el.get('restrictions'))}")
+            if pc["type"] == "ENERGY":
+                kwh = pc["price"] if kwh is None else min(kwh, pc["price"])
+    return " + ".join(parts) or "free", kwh
+
+
+def get_tariffs():
+    key = os.environ.get("CHARGEPRICE_API_KEY")
+    if not key:
+        return {}
+    try:
+        d = get_json(CHARGEPRICE_URL, {"API-Key": key, "Content-Type": "application/json"})
+    except Exception as e:  # an outage or the rate limit must not block the BFE update
+        print(f"Chargeprice skipped: {e}")
+        return {}
+    inc = {(x["type"], x["id"]): x["attributes"] for x in d.get("included", [])}
+    out = defaultdict(dict)
+    for r in d["data"]:
+        rel = r["relationships"]
+        label = f"{inc[('company', rel['emp']['data']['id'])]['name']} {inc[('tariff', rel['tariff']['data']['id'])]['name']}"
+        out[evse_key(r["attributes"]["evse_id"])][label] = tariff(r["attributes"]["elements"])
+    return out
+
+
+def point_tariffs(ids, tariffs):
+    by_price = {}
+    for i in ids:
+        for label, (text, kwh) in tariffs.get(evse_key(i), {}).items():
+            by_price.setdefault((text, kwh), set()).add(label)
+    return sorted(({"price": t, "kwh": k, "by": sorted(b)} for (t, k), b in by_price.items()),
+                  key=lambda x: (x["kwh"] is None, x["kwh"] or 0))
+
+
+def build(oicp, geo, tariffs=None):
+    tariffs = tariffs or {}
     evses = {}
     for op in oicp["EVSEData"]:
         for r in op["EVSEDataRecord"]:
@@ -109,7 +173,8 @@ def build(oicp, geo):
             "name": station_name(first), "addr": address(first), "op": first["_op"],
             "access": first.get("Accessibility"), "open24": first.get("IsOpen24Hours"),
             "price": next((prices[i] for i in ids if prices.get(i)), None),
-            "points": [{"kw": k[0], "type": k[1], "plug": k[2], "ids": v} for k, v in points.items()],
+            "points": [{"kw": k[0], "type": k[1], "plug": k[2], "ids": v,
+                        **({"tariffs": t} if (t := point_tariffs(v, tariffs)) else {})} for k, v in points.items()],
         })
     return stations
 
@@ -118,8 +183,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="site/chargers.json")
     args = ap.parse_args()
-    stations = build(get_json(OICP_URL), get_json(GEOJSON_URL))
-    n_price = sum(1 for s in stations if s["price"])
+    stations = build(get_json(OICP_URL), get_json(GEOJSON_URL), get_tariffs())
+    n_price = sum(1 for s in stations if s["price"] or any("tariffs" in p for p in s["points"]))
     # Failing keeps the previous deploy live instead of shipping a copy without prices.
     if n_price < MIN_PRICED_SHARE * len(stations):
         raise SystemExit(f"Only {n_price} of {len(stations)} stations have a price, refusing to write {args.out}")
@@ -129,7 +194,8 @@ def main():
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(out, f, ensure_ascii=False, separators=(",", ":"))
     n_evse = sum(len(p["ids"]) for s in stations for p in s["points"])
-    print(f"{len(stations)} stations, {n_evse} charge points, {n_price} with price -> {args.out}")
+    n_tariff = sum(1 for s in stations if any("tariffs" in p for p in s["points"]))
+    print(f"{len(stations)} stations, {n_evse} charge points, {n_price} with price ({n_tariff} from Chargeprice) -> {args.out}")
 
 
 if __name__ == "__main__":

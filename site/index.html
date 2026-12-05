@@ -80,6 +80,7 @@ select{background:var(--surface);border:1px solid var(--line);border-radius:6px;
 .pill.busy{color:var(--busy)}
 .pill.price{background:var(--accent-bg);color:var(--accent)}
 .pts{display:flex;flex-direction:column;gap:3px;margin:6px 0}
+.tariff{margin-left:12px}
 .pop a{color:var(--accent);font-weight:600}
 .empty{padding:24px;text-align:center;color:var(--muted)}
 .note{font-size:12px;color:var(--muted)}
@@ -122,7 +123,7 @@ select{background:var(--surface);border:1px solid var(--line);border-radius:6px;
   </div>
   <div class="list" id="list"></div>
   <p class="note">Distances are straight-line. Range per 10 min assumes full station power and 18 kWh/100 km; most cars charge slower than the station maximum.
-    Data: <a href="https://ich-tanke-strom.ch" target="_blank" rel="noopener">ich-tanke-strom.ch</a> (Swiss Federal Office of Energy). Outside Switzerland: <a href="https://openchargemap.org" target="_blank" rel="noopener">Open Charge Map</a> (zoom in to load; no live availability, prices rare). Place search: <a href="https://nominatim.openstreetmap.org" target="_blank" rel="noopener">Nominatim</a> / OpenStreetMap. Prices are known for about a quarter of stations.</p>
+    Data: <a href="https://ich-tanke-strom.ch" target="_blank" rel="noopener">ich-tanke-strom.ch</a> (Swiss Federal Office of Energy). Outside Switzerland: <a href="https://openchargemap.org" target="_blank" rel="noopener">Open Charge Map</a> (zoom in to load; no live availability, prices rare). Place search: <a href="https://nominatim.openstreetmap.org" target="_blank" rel="noopener">Nominatim</a> / OpenStreetMap. Prices per charge point and tariff: <a href="https://chargeprice.github.io/chargeprice-api-docs/api/v1/opendata/charging_prices_switzerland.html" target="_blank" rel="noopener">Chargeprice, Charging Prices Switzerland</a> (open data), otherwise ich-tanke-strom.ch; known for about a quarter of stations.</p>
 </div>
 
 <script>
@@ -166,6 +167,7 @@ function haversineKm(a, b){
 }
 const fmtDist = km => km == null ? "" : km < 1 ? `${Math.round(km*1000/10)*10} m` : `${km < 10 ? km.toFixed(1) : Math.round(km)} km`;
 const priceKwh = p => { const m = p && p.match(/([\d.]+)\s*CHF\/kWh/); return m ? parseFloat(m[1]) : null; };
+const fmtRange = ([lo, hi]) => lo === hi ? `${lo}` : `${lo}–${hi}`;
 const kmPer10Min = kw => Math.round(kw / 6 / KWH_PER_KM);
 
 function prep(s){
@@ -173,7 +175,6 @@ function prep(s){
   s.types = new Set(s.points.map(p => p.type));
   s.plugs = new Set(s.points.map(p => p.plug));
   s.public = s.publicOverride ?? !/restricted|test/i.test(s.access || "");
-  s.kwhPrice = priceKwh(s.price);
   return s;
 }
 function pointsOk(s){
@@ -186,9 +187,13 @@ function visible(){
   const out = [];
   for (const s of stations){
     if (prefs.onlyPublic && !s.public) continue;
-    if (prefs.onlyPrice && !s.price) continue;
     const pts = pointsOk(s);
     if (!pts.length) continue;
+    const kwh = pts.flatMap(p => (p.tariffs || []).map(t => t.kwh)).filter(k => k != null);
+    s.tariffed = pts.some(p => p.tariffs);
+    if (prefs.onlyPrice && !s.price && !s.tariffed) continue;
+    s.kwhRange = kwh.length ? [Math.min(...kwh), Math.max(...kwh)] : null;
+    s.kwhPrice = s.kwhRange ? s.kwhRange[0] : priceKwh(s.price);
     const ids = pts.flatMap(p => p.ids);
     s.free = freeCount(ids); s.known = knownCount(ids); s.total = ids.length; s.shown = pts;
     if (prefs.onlyFree && !s.free) continue;
@@ -202,7 +207,8 @@ function pointLine(p){
   const sp = speedOf(p.kw), free = freeCount(p.ids), known = knownCount(p.ids);
   const avail = known ? `<span class="pill ${free ? "free" : "busy"}">${free}/${p.ids.length} free</span>` : `<span class="pill">${p.ids.length}× status ?</span>`;
   return `<div class="row"><span class="pill kw" style="background:${css(sp.var)}">${p.kw ? p.kw + " kW" : "? kW"} ${p.type}</span>
-    <span class="pill">${esc(p.plug)}</span>${avail}${p.kw ? `<span class="sub">≈ ${kmPer10Min(p.kw)} km / 10 min</span>` : ""}</div>`;
+    <span class="pill">${esc(p.plug)}</span>${avail}${p.kw ? `<span class="sub">≈ ${kmPer10Min(p.kw)} km / 10 min</span>` : ""}</div>`
+    + (p.tariffs || []).map(t => `<div class="row tariff"><span class="pill price">${esc(t.price)}</span><span class="sub">${t.by.map(esc).join(", ")}</span></div>`).join("");
 }
 function popupHtml(s){
   const nav = `https://www.google.com/maps/dir/?api=1&destination=${s.lat},${s.lon}`;
@@ -210,7 +216,7 @@ function popupHtml(s){
     <div class="sub">${esc(s.op)}${s.km != null ? " · " + fmtDist(s.km) : ""}</div>
     <div class="sub">${esc(s.addr)}</div>
     <div class="pts">${s.shown.map(pointLine).join("")}</div>
-    <div class="row"><span class="pill ${s.price ? "price" : ""}">${esc(s.price || "Price: ask operator")}</span>
+    <div class="row">${s.tariffed ? "" : `<span class="pill ${s.price ? "price" : ""}">${esc(s.price || "Price: ask operator")}</span>`}
     <span class="sub">${esc(s.access || "")}${s.open24 ? " · 24 h" : ""}</span></div>
     <div style="margin-top:6px"><a href="${nav}" target="_blank" rel="noopener">Navigate →</a></div></div>`;
 }
@@ -246,7 +252,7 @@ function drawList(list){
         const sp = speedOf(p.kw);
         return `<span class="pill kw" style="background:${css(sp.var)}">${p.kw ? p.kw + " kW" : "? kW"} ${p.type} · ${esc(p.plug)}</span>`;}).join("")}
         ${s.known ? `<span class="pill ${s.free ? "free" : "busy"}">${s.free}/${s.total} free</span>` : ""}
-        ${s.price ? `<span class="pill price">${esc(s.price)}</span>` : ""}</div></div>`).join("")
+        ${s.kwhRange ? `<span class="pill price">${fmtRange(s.kwhRange)} CHF/kWh</span>` : s.price ? `<span class="pill price">${esc(s.price)}</span>` : ""}</div></div>`).join("")
     : `<div class="empty">No stations match these filters.</div>`;
   $("list").querySelectorAll(".item").forEach(el => {
     const go = () => { const s = top[+el.dataset.i]; map.flyTo([s.lat, s.lon], Math.max(map.getZoom(), 15)); s.marker.openPopup(); $("map").scrollIntoView({behavior:"smooth", block:"center"}); };
